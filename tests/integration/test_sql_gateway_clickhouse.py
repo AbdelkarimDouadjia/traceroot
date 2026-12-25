@@ -604,6 +604,26 @@ def test_bounded_query_matches_its_unbounded_form(gateway, label, sql):
 
 
 @pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("BETWEEN toDate('2026-09-01') AND toDate('2026-09-05')", IN_WINDOW | {"sem-b0905"}),
+        (
+            "> DATE '2026-09-01' AND span_start_time <= DATE '2026-09-05'",
+            IN_WINDOW - {"sem-b0901"} | {"sem-b0905"},
+        ),
+        ("= toDate('2026-09-01')", {"sem-b0901"}),
+    ],
+    ids=["BETWEEN", "exclusive start, inclusive end", "equality"],
+)
+def test_a_date_bounds_the_window_at_its_midnight(gateway, predicate, expected):
+    """These failed: ClickHouse refuses to shift a ``Date`` by the millisecond that maps
+    ``>`` and ``<=`` onto the view's bounds. The seeded rows sit on both midnights."""
+    sql = f"SELECT span_id FROM spans WHERE span_start_time {predicate}"
+    assert _values(_rows(gateway, sql, PROJECT_SEM)) == expected
+    assert _values(_rows(gateway, sql, PROJECT_SEM, open_bounds=True)) == expected
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         "SELECT s.span_id FROM spans AS s INNER JOIN traces AS t ON s.trace_id = t.trace_id "

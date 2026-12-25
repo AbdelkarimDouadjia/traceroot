@@ -752,27 +752,28 @@ class TestTimeRange:
 
     SHIFT = "+ toIntervalMillisecond(1)"
 
+    @pytest.mark.parametrize("bound", ["'2026-09-01'", "toDate('2026-09-01')"])
     @pytest.mark.parametrize(
         ("predicate", "side"),
         [
-            ("span_start_time > '2026-09-01'", "start_time"),
-            ("'2026-09-01' < span_start_time", "start_time"),
-            ("span_start_time <= '2026-09-01'", "end_time"),
-            ("'2026-09-01' >= span_start_time", "end_time"),
+            ("span_start_time > {}", "start_time"),
+            ("{} < span_start_time", "start_time"),
+            ("span_start_time <= {}", "end_time"),
+            ("{} >= span_start_time", "end_time"),
         ],
     )
     def test_an_exclusive_comparison_shifts_by_one_millisecond(
-        self, predicate: str, side: str
+        self, predicate: str, side: str, bound: str
     ) -> None:
         # The view's lower bound is inclusive and its upper bound subtracts a
         # millisecond, so both of these land on exactly what the caller asked for.
+        # The bound is converted first: a Date can't be shifted by a millisecond.
         call = _view_call(
-            scope_and_render(f"SELECT count() FROM spans WHERE {predicate}", PID)[0],
+            scope_and_render(f"SELECT count() FROM spans WHERE {predicate.format(bound)}", PID)[0],
             "spans_public_v1",
         )
-        assert (
-            f"{side} = toTimeZone(toDateTime64('2026-09-01' {self.SHIFT}, 3), timezone())" in call
-        )
+        shifted = f"toDateTime64({bound}, 3) {self.SHIFT}"
+        assert f"{side} = toTimeZone(toDateTime64({shifted}, 3), timezone())" in call
 
     def test_the_other_side_is_still_open(self) -> None:
         call = _view_call(

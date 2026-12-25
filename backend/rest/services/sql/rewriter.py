@@ -156,16 +156,19 @@ def _next_millisecond(value: exp.Expression) -> exp.Expression:
     value because the bound may be relative, such as ``now() - INTERVAL 1 HOUR``,
     and has no value until the server evaluates it.
 
-    Exact at any precision, because ``_as_bound`` truncates to milliseconds after
-    the shift. For a caller bound of ``12:00:00.0005``, ``> X`` admits a
-    ``DateTime64(3)`` column from ``12:00:00.001``, and the shift gives
-    ``toDateTime64(12:00:00.0015, 3)``, which truncates to exactly that. On the
-    upper side the view subtracts the millisecond again, so ``<= X`` reaches the
+    The value is converted before the shift, because ClickHouse refuses to add
+    milliseconds to a ``Date``, and that is what ``toDate(…)``, ``DATE '…'`` and
+    ``dateTrunc('week', …)`` give.
+
+    Exact at any precision, because the conversion truncates to milliseconds. For a
+    caller bound of ``12:00:00.0005``, ``> X`` admits a ``DateTime64(3)`` column from
+    ``12:00:00.001``, and the truncated ``12:00:00.000`` shifts to exactly that. On
+    the upper side the view subtracts the millisecond again, so ``<= X`` reaches the
     view as ``<= 12:00:00.000``, which is what ``<= 12:00:00.0005`` admits.
     Verified against ClickHouse 25.2.
     """
     return exp.Add(
-        this=value.copy(),
+        this=exp.Anonymous(this="toDateTime64", expressions=[value.copy(), exp.Literal.number(3)]),
         expression=exp.Anonymous(this="toIntervalMillisecond", expressions=[exp.Literal.number(1)]),
     )
 
