@@ -38,6 +38,10 @@ Policy summary
 10. Function gate — ALLOWLIST-PRIMARY: every function node's lowercased name
     must be in ``ALLOWED_FUNCTIONS``.  The blocklist (``BLOCKED_FUNCTIONS`` and
     ``BLOCKED_PREFIXES``) wins even if a name also appears in the allowlist.
+11. A placeholder may not use a reserved name: ``project_id``, or one that begins
+    with ``scope_``.
+12. A join must be one that ClickHouse runs, and have an ``ON`` or ``USING`` clause
+    unless it is a ``CROSS``, comma or ``ARRAY`` join.
 
 Sqlglot findings / surprises
 -----------------------------
@@ -248,6 +252,16 @@ _INTERNAL_VIEWS: frozenset[str] = frozenset({"spans_public_v1", "traces_public_v
 # Layer 1, independent of how the service later merges the bind map.
 _RESERVED_PARAM_PREFIX = "scope_"
 
+# The joins ClickHouse runs, as the kinds it takes with each side. Measured on 25.2 and
+# 26.8, which agree. sqlglot reads a comma join as CROSS, and it also reads joins that
+# are not here, such as FULL ANY and LEFT INNER.
+_JOINS: dict[str, tuple[str, ...]] = {
+    "": ("", "INNER", "CROSS", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
+    "LEFT": ("", "OUTER", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
+    "RIGHT": ("", "OUTER", "ANY", "SEMI", "ANTI"),
+    "FULL": ("", "OUTER"),
+}
+
 
 # Func node types that preserve the user-written name in ``node.name``. Every
 # other ``exp.Func`` is a modelled subclass (Count, Sum, Quantile, …) whose
@@ -365,6 +379,37 @@ def is_blocked_function(node: exp.Expression) -> bool:
         return False
     name = _func_name(node)
     return name in BLOCKED_FUNCTIONS or any(name.startswith(p) for p in BLOCKED_PREFIXES)
+
+
+def _check_join(join: exp.Join) -> None:
+    """Reject *join* unless ClickHouse runs it as written.
+
+    Two joins were answered with the wrong rows. sqlglot renders a ``JOIN`` without a
+    condition as a comma, so one whose ``ON`` was forgotten ran as a cross join. It also
+    reads ``a JOIN b JOIN c ON ... ON ...`` as a join inside a join, which the rewriter
+    loses when it replaces ``b``. ClickHouse refuses both, and every other join rejected
+    here, with code 48 or 62. The service keeps those codes opaque, because they can also
+    mean a defect in the gateway, so the caller's own join came back as a server error.
+    """
+    if isinstance(join.this, exp.Lateral):
+        raise SqlValidationError("LATERAL and APPLY joins are not supported by ClickHouse")
+
+    side, kind = join.side, join.kind
+    name = " ".join(word for word in (side, kind, "JOIN") if word)
+    if kind not in _JOINS[side]:
+        supported = [f"{s} {kind} JOIN".lstrip() for s, kinds in _JOINS.items() if kind in kinds]
+        raise SqlValidationError(
+            f"{name} is not supported by ClickHouse (supported: {', '.join(supported)})"
+            if supported
+            else f"{kind} is not supported by ClickHouse"
+        )
+
+    has_condition = bool(join.args.get("on") or join.args.get("using"))
+    if kind in ("CROSS", "ARRAY"):
+        if has_condition:
+            raise SqlValidationError(f"{name} cannot have an ON or USING clause")
+    elif not has_condition or join.this.args.get("joins"):
+        raise SqlValidationError(f"{name} needs an ON or USING clause right after its table")
 
 
 def validate(sql: str) -> exp.Query:
@@ -496,6 +541,10 @@ def validate(sql: str) -> exp.Query:
         # SAMPLE: views cannot be sampled, and the rewriter would silently drop it.
         if isinstance(node, exp.TableSample):
             raise SqlValidationError("SAMPLE clause is not allowed")
+
+        # 12. Joins ClickHouse does not run.
+        if isinstance(node, exp.Join):
+            _check_join(node)
 
         # 5b. Table whitelist.
         if isinstance(node, exp.Table):
