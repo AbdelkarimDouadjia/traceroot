@@ -25,12 +25,13 @@ import re
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 from fastapi.testclient import TestClient
 
 import rest.routers.public.sql as sql_router
 from rest.main import app
 from rest.routers.public.deps import AuthResult, authenticate_public_caller
-from rest.services.sql.errors import SqlExecutionError
+from rest.services.sql.errors import SqlExecutionError, SqlValidationError
 from rest.services.sql.schema import PUBLIC_TABLES
 from rest.services.sql.service import SqlQueryService
 from shared.config import settings
@@ -504,6 +505,63 @@ def test_a_mistake_in_the_caller_s_aggregates_or_calls_is_a_client_error(http, l
     # a typo in their GROUP BY from an outage, and every one paged the gateway.
     resp = http(PROJECT_A).post(SQL_URL, json={"query": sql}, headers=AUTH_HEADER)
     assert resp.status_code == 400, f"{label}: {resp.status_code} {resp.text}"
+    assert resp.json()["detail"] == detail
+    _assert_no_leak(resp.text)
+
+
+ON = "ON s.trace_id = t.trace_id"
+ONE_TRACE = "(SELECT '' AS trace_id, now64(3) AS trace_start_time) AS t"
+ONE_SPAN = "(SELECT '' AS trace_id, '' AS span_id, now64(3) AS span_start_time) AS s"
+
+
+def _join(join: str, condition: str = ON, left="traces AS t", right="spans AS s") -> str:
+    return f"SELECT count() FROM {left} {join} {right} {condition}"
+
+
+@pytest.mark.parametrize("kind", ["", "INNER", "OUTER", "CROSS", "ANY", "SEMI", "ANTI", "ASOF"])
+@pytest.mark.parametrize("side", ["", "LEFT", "RIGHT", "FULL"])
+def test_the_gateway_answers_the_joins_clickhouse_runs_and_refuses_the_rest(
+    gateway, service, side, kind
+):
+    # The validator holds a table of the joins ClickHouse runs. This asks the server.
+    join = " ".join(word for word in (side, kind, "JOIN") if word)
+    condition = {"CROSS": "", "ASOF": f"{ON} AND t.trace_start_time >= s.span_start_time"}.get(
+        kind, ON
+    )
+    try:
+        gateway.admin.query(_join(join, condition, ONE_TRACE, ONE_SPAN))
+    except DatabaseError as exc:
+        assert re.search(r"Code: (48|62)\. ", str(exc))
+        with pytest.raises(SqlValidationError, match=f"^{join} is not supported by ClickHouse"):
+            service.run(_join(join, condition), PROJECT_A)
+    else:
+        assert service.run(_join(join, condition), PROJECT_A).row_count == 1
+
+
+@pytest.mark.parametrize(
+    "join,condition,detail",
+    [
+        ("JOIN", "", "JOIN needs an ON or USING clause right after its table"),
+        ("LEFT JOIN", "", "LEFT JOIN needs an ON or USING clause right after its table"),
+        (
+            "JOIN",
+            f"JOIN {ONE_SPAN.replace('AS s', 'AS u')} ON u.span_id = s.span_id {ON}",
+            "JOIN needs an ON or USING clause right after its table",
+        ),
+        ("CROSS JOIN", ON, "CROSS JOIN cannot have an ON or USING clause"),
+    ],
+    ids=["forgotten", "forgotten on a LEFT JOIN", "a join inside a join", "on a CROSS JOIN"],
+)
+def test_a_join_with_its_condition_missing_or_misplaced_is_a_client_error(
+    gateway, http, join, condition, detail
+):
+    # The first and the third used to answer: a cross join, and the join inside dropped.
+    with pytest.raises(DatabaseError, match=r"Code: 62\. "):
+        gateway.admin.query(_join(join, condition, ONE_TRACE, ONE_SPAN))
+    resp = http(PROJECT_A).post(
+        SQL_URL, json={"query": _join(join, condition)}, headers=AUTH_HEADER
+    )
+    assert resp.status_code == 400, f"{resp.status_code} {resp.text}"
     assert resp.json()["detail"] == detail
     _assert_no_leak(resp.text)
 

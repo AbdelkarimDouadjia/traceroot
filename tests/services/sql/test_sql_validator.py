@@ -978,3 +978,141 @@ def test_sample_clause_rejected(sql: str) -> None:
     with pytest.raises(SqlValidationError) as exc_info:
         validate(sql)
     assert str(exc_info.value) == "SAMPLE clause is not allowed"
+
+
+ON = "ON s.trace_id = t.trace_id"
+
+
+def _join(join: str, condition: str = ON) -> str:
+    return f"SELECT count() FROM traces AS t {join} spans AS s {condition}"
+
+
+# sqlglot reads each of these. ClickHouse refuses them all with code 48 or 62, which
+# the service reports as a server error, so the caller's own join came back as a 500.
+@pytest.mark.parametrize(
+    "join,message",
+    [
+        (
+            "FULL ANY JOIN",
+            "FULL ANY JOIN is not supported by ClickHouse"
+            " (supported: ANY JOIN, LEFT ANY JOIN, RIGHT ANY JOIN)",
+        ),
+        (
+            "ANY FULL JOIN",
+            "FULL ANY JOIN is not supported by ClickHouse"
+            " (supported: ANY JOIN, LEFT ANY JOIN, RIGHT ANY JOIN)",
+        ),
+        (
+            "GLOBAL FULL SEMI JOIN",
+            "FULL SEMI JOIN is not supported by ClickHouse"
+            " (supported: SEMI JOIN, LEFT SEMI JOIN, RIGHT SEMI JOIN)",
+        ),
+        (
+            "FULL ANTI JOIN",
+            "FULL ANTI JOIN is not supported by ClickHouse"
+            " (supported: ANTI JOIN, LEFT ANTI JOIN, RIGHT ANTI JOIN)",
+        ),
+        (
+            "ASOF RIGHT JOIN",
+            "RIGHT ASOF JOIN is not supported by ClickHouse (supported: ASOF JOIN, LEFT ASOF JOIN)",
+        ),
+        (
+            "FULL ASOF JOIN",
+            "FULL ASOF JOIN is not supported by ClickHouse (supported: ASOF JOIN, LEFT ASOF JOIN)",
+        ),
+        (
+            "OUTER JOIN",
+            "OUTER JOIN is not supported by ClickHouse"
+            " (supported: LEFT OUTER JOIN, RIGHT OUTER JOIN, FULL OUTER JOIN)",
+        ),
+        (
+            "LEFT INNER JOIN",
+            "LEFT INNER JOIN is not supported by ClickHouse (supported: INNER JOIN)",
+        ),
+        ("STRAIGHT_JOIN", "STRAIGHT_JOIN is not supported by ClickHouse"),
+        (
+            "LEFT JOIN LATERAL (SELECT 1) AS x ON 1 = 1 JOIN",
+            "LATERAL and APPLY joins are not supported by ClickHouse",
+        ),
+        (
+            "CROSS APPLY (SELECT 1) AS x JOIN",
+            "LATERAL and APPLY joins are not supported by ClickHouse",
+        ),
+        (
+            ", LATERAL (SELECT 1) AS x JOIN",
+            "LATERAL and APPLY joins are not supported by ClickHouse",
+        ),
+    ],
+)
+def test_a_join_clickhouse_does_not_run_is_rejected(join: str, message: str) -> None:
+    with pytest.raises(SqlValidationError) as exc_info:
+        validate(_join(join))
+    assert str(exc_info.value) == message
+
+
+def test_a_side_an_array_join_does_not_have_is_rejected() -> None:
+    with pytest.raises(SqlValidationError) as exc_info:
+        validate("SELECT count() FROM spans AS s RIGHT ARRAY JOIN mapKeys(s.metadata) AS k")
+    assert str(exc_info.value) == (
+        "RIGHT ARRAY JOIN is not supported by ClickHouse (supported: ARRAY JOIN, LEFT ARRAY JOIN)"
+    )
+
+
+# sqlglot renders a JOIN without a condition as a comma, so the first of these was
+# answered as a cross join, and so was PASTE JOIN, which it reads as "traces AS PASTE".
+# In the last one, the rewriter lost the join inside the other.
+@pytest.mark.parametrize(
+    "sql,name",
+    [
+        pytest.param(_join("JOIN", ""), "JOIN", id="forgotten"),
+        pytest.param(_join("JOIN", "WHERE s.trace_id = t.trace_id"), "JOIN", id="in-where"),
+        pytest.param("SELECT count() FROM traces PASTE JOIN spans", "JOIN", id="paste"),
+        pytest.param(_join("INNER JOIN", ""), "INNER JOIN", id="inner"),
+        pytest.param(_join("LEFT JOIN", ""), "LEFT JOIN", id="left"),
+        pytest.param(_join("ANY LEFT JOIN", ""), "LEFT ANY JOIN", id="left-any"),
+        pytest.param(_join("JOIN", f"{ON} LEFT JOIN spans AS u"), "LEFT JOIN", id="second-join"),
+        pytest.param(_join("JOIN", f"JOIN spans AS u {ON}"), "JOIN", id="first-join"),
+        pytest.param(f"SELECT * FROM ({_join('JOIN', '')}) AS q", "JOIN", id="in-subquery"),
+        pytest.param(f"WITH c AS ({_join('JOIN', '')}) SELECT * FROM c", "JOIN", id="in-cte"),
+        pytest.param(f"SELECT 1 UNION ALL {_join('JOIN', '')}", "JOIN", id="in-union-arm"),
+        pytest.param(
+            _join("JOIN", f"JOIN spans AS u ON u.span_id = s.span_id {ON}"), "JOIN", id="nested"
+        ),
+    ],
+)
+def test_a_join_without_a_condition_after_its_table_is_rejected(sql: str, name: str) -> None:
+    with pytest.raises(SqlValidationError) as exc_info:
+        validate(sql)
+    assert str(exc_info.value) == f"{name} needs an ON or USING clause right after its table"
+
+
+@pytest.mark.parametrize("condition", [ON, "USING (trace_id)"])
+def test_a_cross_join_with_a_condition_is_rejected(condition: str) -> None:
+    with pytest.raises(SqlValidationError) as exc_info:
+        validate(_join("CROSS JOIN", condition))
+    assert str(exc_info.value) == "CROSS JOIN cannot have an ON or USING clause"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        _join("JOIN"),
+        _join("INNER JOIN"),
+        _join("LEFT JOIN", "USING (trace_id)"),
+        _join("RIGHT OUTER JOIN", "USING trace_id"),
+        _join("FULL OUTER JOIN"),
+        _join("GLOBAL ANY LEFT JOIN"),
+        _join("RIGHT ANY JOIN"),
+        _join("SEMI JOIN"),
+        _join("LEFT ANTI JOIN"),
+        _join("ASOF LEFT JOIN", f"{ON} AND t.trace_start_time >= s.span_start_time"),
+        _join("JOIN", "ON true"),
+        _join("CROSS JOIN", ""),
+        _join(",", ""),
+        _join(",", f"JOIN spans AS u {ON}"),
+        "SELECT count() FROM spans AS s ARRAY JOIN mapKeys(s.metadata) AS k",
+        "SELECT count() FROM spans AS s LEFT ARRAY JOIN mapKeys(s.metadata) AS k",
+    ],
+)
+def test_a_join_clickhouse_runs_is_accepted(sql: str) -> None:
+    validate(sql)
