@@ -131,3 +131,74 @@ class TestRepeatedClause:
     )
     def test_the_same_clause_in_another_query_is_not_a_repeat(self, sql: str) -> None:
         validate(sql)
+
+
+class TestJoins:
+    """The words before ``JOIN`` mean what they mean in ClickHouse."""
+
+    @pytest.mark.parametrize(
+        "written, sent",
+        [
+            ("INNER ANY JOIN", "ANY JOIN"),
+            ("ANY INNER JOIN", "ANY JOIN"),
+            ("INNER ASOF JOIN", "ASOF JOIN"),
+            ("ALL JOIN", "ALL JOIN"),
+            ("INNER ALL JOIN", "ALL JOIN"),
+            ("ALL INNER JOIN", "ALL JOIN"),
+            ("LEFT ALL JOIN", "LEFT ALL JOIN"),
+            ("ALL LEFT JOIN", "LEFT ALL JOIN"),
+            ("LEFT ANY OUTER JOIN", "LEFT ANY JOIN"),
+            ("ANY RIGHT OUTER JOIN", "RIGHT ANY JOIN"),
+            ("LEFT SEMI OUTER JOIN", "LEFT SEMI JOIN"),
+            ("GLOBAL ALL FULL OUTER JOIN", "GLOBAL FULL ALL JOIN"),
+            # The ones sqlglot reads by itself.
+            ("JOIN", "JOIN"),
+            ("INNER JOIN", "INNER JOIN"),
+            ("LEFT OUTER JOIN", "LEFT OUTER JOIN"),
+            ("ANTI LEFT JOIN", "LEFT ANTI JOIN"),
+        ],
+    )
+    @pytest.mark.parametrize("left, right", [("t", "s"), ("traces", "spans")])
+    def test_every_word_order_is_read(self, written: str, sent: str, left: str, right: str) -> None:
+        tables = {"t": "traces AS t", "s": "spans AS s"}
+        sql = _rendered(
+            f"SELECT count() FROM {tables.get(left, left)} {written} {tables.get(right, right)} "
+            f"ON {left}.trace_id = {right}.trace_id"
+        )
+        # Without an alias, the first word must not become the name of the table.
+        assert f") AS {left} {sent} spans_public_v1(" in sql
+        assert sql.endswith(f") AS {right} ON {left}.trace_id = {right}.trace_id")
+
+    def test_inner_array_join_is_an_array_join(self) -> None:
+        sql = _rendered("SELECT k FROM spans AS s INNER ARRAY JOIN mapKeys(s.metadata) AS k")
+        assert sql.endswith(") AS s ARRAY JOIN mapKeys(s.metadata) AS k")
+
+    @pytest.mark.parametrize("words", ["INNER SEMI", "ALL CROSS", "LEFT OUTER ANY", "ALL ANY"])
+    def test_words_that_do_not_go_together_are_refused(self, words: str) -> None:
+        upto_first_word = f"SELECT count() FROM traces AS t {words.split()[0]}"
+        with pytest.raises(SqlValidationError) as exc:
+            validate(f"SELECT count() FROM traces AS t {words} JOIN spans AS s USING (trace_id)")
+        assert str(exc.value).endswith(f"near line 1, column {len(upto_first_word)}")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT count() FROM traces AS all JOIN spans USING (trace_id)",
+            "SELECT count() FROM traces `all` JOIN spans USING (trace_id)",
+            "WITH all AS (SELECT trace_id FROM traces) "
+            "SELECT count() FROM spans JOIN all USING (trace_id)",
+        ],
+        ids=["after AS", "quoted", "the name of a CTE"],
+    )
+    def test_all_can_still_be_a_name(self, sql: str) -> None:
+        validate(sql)
+
+    @pytest.mark.parametrize("word", ["ALL", "INNER", "LEFT", "FULL OUTER"])
+    def test_none_of_them_can_stand_before_union(self, word: str) -> None:
+        # sqlglot reads them there, and ClickHouse then answered with a syntax error.
+        upto_word = f"SELECT trace_id FROM traces AS t {word.split()[0]}"
+        with pytest.raises(SqlValidationError) as exc:
+            validate(
+                f"SELECT trace_id FROM traces AS t {word} UNION ALL SELECT trace_id FROM spans"
+            )
+        assert str(exc.value).endswith(f"near line 1, column {len(upto_word)}")

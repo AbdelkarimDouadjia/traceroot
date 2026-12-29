@@ -257,10 +257,10 @@ _RESERVED_PARAM_PREFIX = "scope_"
 # 26.8, which agree. sqlglot reads a comma join as CROSS, and it also reads joins that
 # are not here, such as FULL ANY and LEFT INNER.
 _JOINS: dict[str, tuple[str, ...]] = {
-    "": ("", "INNER", "CROSS", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
-    "LEFT": ("", "OUTER", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
-    "RIGHT": ("", "OUTER", "ANY", "SEMI", "ANTI"),
-    "FULL": ("", "OUTER"),
+    "": ("", "INNER", "CROSS", "ALL", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
+    "LEFT": ("", "OUTER", "ALL", "ANY", "SEMI", "ANTI", "ASOF", "ARRAY"),
+    "RIGHT": ("", "OUTER", "ALL", "ANY", "SEMI", "ANTI"),
+    "FULL": ("", "OUTER", "ALL"),
 }
 
 

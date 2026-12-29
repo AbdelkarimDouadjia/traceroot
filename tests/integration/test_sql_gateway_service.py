@@ -518,7 +518,9 @@ def _join(join: str, condition: str = ON, left="traces AS t", right="spans AS s"
     return f"SELECT count() FROM {left} {join} {right} {condition}"
 
 
-@pytest.mark.parametrize("kind", ["", "INNER", "OUTER", "CROSS", "ANY", "SEMI", "ANTI", "ASOF"])
+@pytest.mark.parametrize(
+    "kind", ["", "INNER", "OUTER", "CROSS", "ALL", "ANY", "SEMI", "ANTI", "ASOF"]
+)
 @pytest.mark.parametrize("side", ["", "LEFT", "RIGHT", "FULL"])
 def test_the_gateway_answers_the_joins_clickhouse_runs_and_refuses_the_rest(
     gateway, service, side, kind

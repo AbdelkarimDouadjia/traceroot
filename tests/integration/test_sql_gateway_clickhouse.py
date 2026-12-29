@@ -228,6 +228,34 @@ def test_limit_by_is_applied_before_the_limit_on_the_whole_result(
     assert [row[0] for row in _rows(gateway, sql, PROJECT_A)] == expected
 
 
+@pytest.mark.parametrize(
+    "join",
+    [
+        "INNER ANY JOIN",
+        "ANY INNER JOIN",
+        "INNER ASOF JOIN",
+        "INNER ALL JOIN",
+        "ALL INNER JOIN",
+        "ALL LEFT JOIN",
+        "FULL ALL OUTER JOIN",
+        "LEFT ANY OUTER JOIN",
+        "ANY RIGHT OUTER JOIN",
+        "LEFT SEMI OUTER JOIN",
+        "ANTI RIGHT OUTER JOIN",
+    ],
+)
+def test_clickhouse_reads_the_join_sent_as_the_one_written(gateway, join):
+    # Neither side reads a table, so the join is all that rendering can change.
+    side = "(SELECT '' AS trace_id)"
+    written = f"SELECT count() FROM {side} AS t {join} {side} AS s ON t.trace_id = s.trace_id"
+    sent, _ = rewriter.scope_and_render(written, PROJECT_A)
+    as_read = "SELECT formatQuerySingleLine({sql:String})"
+    assert (
+        gateway.admin.query(as_read, parameters={"sql": sent}).result_rows
+        == gateway.admin.query(as_read, parameters={"sql": written}).result_rows
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. What the read-only account can and cannot do, asked of the database directly
 # ---------------------------------------------------------------------------
