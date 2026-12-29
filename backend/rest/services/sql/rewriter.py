@@ -16,7 +16,7 @@ Public interface
     Literal-fallback guard — accepts only alphanumerics plus ``_``, ``:``,
     ``.``, and ``-``.
 
-``scope_and_render(sql, project_id, retention_floor=None) -> (str, dict[str, str])``
+``scope_and_render(sql, project_id, retention_floor=None, parameters=None) -> (str, dict[str, str])``
     Validate → rewrite → verify → render.  Every injected curated-view call
     carries ``project_id``, ``start_time`` and ``end_time``, and a spans view
     call also carries ``trace_ids``.  When *retention_floor* is given,
@@ -47,8 +47,9 @@ dependency, no I/O, no side effects.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import sqlglot.expressions as exp
 from sqlglot.optimizer.scope import build_scope
@@ -509,9 +510,15 @@ def _extract_trace_ids(
     return min(candidates, key=len, default=[])
 
 
-def _bounds_by_table(tree: exp.Expression) -> dict[int, _Bounds]:
+def _bounds_by_table(
+    tree: exp.Expression, parameters: Mapping[str, Any] | None = None
+) -> dict[int, _Bounds]:
     """Map each public table node to the bounds of the scope that owns it: its
     time window and, for the spans table, the trace IDs it is filtered on.
+
+    A window on a side a join pads or picks from is refused unless it is exact
+    there; see ``_join_exposure``. *parameters* are the caller's values, read only
+    to tell whether a ``{name:Type}`` lower bound on a padded side is after 1970.
 
     Extraction is per scope, never a query-wide walk. A global walk lets a
     subquery's predicate bound the outer view call: in
@@ -556,6 +563,7 @@ def _bounds_by_table(tree: exp.Expression) -> dict[int, _Bounds]:
             and source.name.lower() in TABLE_VIEW_MAP
         ]
         qualified = len(public) > 1
+        exposure = _join_exposure(select)
 
         for name, source in public:
             column = _TIME_COLUMN[source.name.lower()]
@@ -567,6 +575,13 @@ def _bounds_by_table(tree: exp.Expression) -> dict[int, _Bounds]:
             trace_ids: list[exp.Literal] = []
             if alone and trace_column is not None and trace_column not in aliased:
                 trace_ids = _extract_trace_ids(where, trace_column, aliases, qualified)
+            exposed = exposure.get(id(source))
+            if (
+                exposed is not None
+                and (start is not None or end is not None)
+                and (exposed[0] == "picked" or not _rejects_padded_row(start, parameters or {}))
+            ):
+                raise _exposed_window_error(exposed, name, source.name.lower(), column)
             bounds[id(source)] = (
                 start.copy() if start is not None else _open(_OPEN_START),
                 end.copy() if end is not None else _open(_OPEN_END),
@@ -574,6 +589,261 @@ def _bounds_by_table(tree: exp.Expression) -> dict[int, _Bounds]:
             )
 
     return bounds
+
+
+#: What a join reads a padded row's time as, plus a day. With ClickHouse's default
+#: ``join_use_nulls = 0``, the side a join fills in when nothing matches carries
+#: each type's default, so its ``DateTime64`` is the epoch. The read-only account
+#: refuses every per-query setting, so no query can change that. A lower bound
+#: that cannot be earlier than this rejects that row in any timezone, since an
+#: offset moves an instant by 14 hours at most.
+_AFTER_PADDED_TIME = datetime(1970, 1, 2)
+
+#: The earliest instant the server's ``now()`` can read: the start of the year this
+#: rule was written. It only needs to tell that ``now() - INTERVAL 7 DAY`` is after
+#: 1970, so it does not move.
+_NOW_AT_LEAST = datetime(2026, 1, 1)
+
+#: Each interval unit's length, rounded up so a subtraction is never undercounted.
+_UNIT_LENGTH: dict[str, timedelta] = {
+    "MILLISECOND": timedelta(milliseconds=1),
+    "SECOND": timedelta(seconds=1),
+    "MINUTE": timedelta(minutes=1),
+    "HOUR": timedelta(hours=1),
+    "DAY": timedelta(days=1),
+    "WEEK": timedelta(weeks=1),
+    "MONTH": timedelta(days=31),
+    "QUARTER": timedelta(days=92),
+    "YEAR": timedelta(days=366),
+}
+
+#: Conversions whose result is at most a day before their first argument: a
+#: timezone moves an instant by 14 hours at most, and these truncate to the day at
+#: the coarsest.
+_WITHIN_A_DAY = frozenset(
+    {
+        "todatetime",
+        "todatetime64",
+        "todate",
+        "totimezone",
+        "tostartofday",
+        "tostartofhour",
+        "tostartofminute",
+    }
+)
+
+_DATE_PREFIX = re.compile(r"\s*(\d{4})-(\d{1,2})-(\d{1,2})")
+
+#: How deep ``_earliest`` reads a bound. Real bounds are a few levels deep; a deeper
+#: one is unknown, which costs it only the refusal below.
+_EARLIEST_DEPTH = 32
+
+
+def _date_of(text: str) -> datetime | None:
+    """The date *text* starts with, as ``YYYY-MM-DD``, or None."""
+    match = _DATE_PREFIX.match(text)
+    if match is None:
+        return None
+    try:
+        return datetime(int(match[1]), int(match[2]), int(match[3]))
+    except ValueError:
+        return None
+
+
+def _interval(node: exp.Expression) -> timedelta | None:
+    """The non-negative length *node* adds or subtracts, or None for any other node.
+
+    A bare number counts as days, the longer of the two readings ClickHouse gives
+    it: seconds beside a ``DateTime`` and days beside a ``Date``.
+    """
+    name = _call_name(node)
+    if isinstance(node, exp.Interval):
+        count, unit = node.this, node.text("unit").upper()
+    elif name is not None and name.startswith("tointerval") and len(node.expressions) == 1:
+        count, unit = node.expressions[0], name.removeprefix("tointerval").upper()
+    elif isinstance(node, exp.Literal) and not node.is_string:
+        count, unit = node, "DAY"
+    else:
+        return None
+    length = _UNIT_LENGTH.get(unit) or _UNIT_LENGTH.get(unit.removesuffix("S"))
+    if length is None or not isinstance(count, exp.Literal):
+        return None
+    try:
+        amount = float(count.this)
+        return length * amount if 0 <= amount < 1e6 else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _earliest(
+    node: exp.Expression, parameters: Mapping[str, Any], depth: int = 0
+) -> datetime | None:
+    """An instant *node* cannot be before, read as a naive date, or None if unknown.
+
+    Reads the shapes a lower bound takes: a date string, a ``{name:Type}`` parameter
+    whose value is one, ``now()``, either moved by a plain interval, and the
+    conversions in ``_WITHIN_A_DAY`` around them, each of which costs a day. Anything
+    else is unknown, which the caller treats as a bound that may admit a padded row.
+    """
+    if depth > _EARLIEST_DEPTH:
+        return None
+    name = _call_name(node)
+    arguments = node.expressions if name is not None else []
+    try:
+        if isinstance(node, exp.Paren):
+            return _earliest(node.this, parameters, depth + 1)
+        if isinstance(node, exp.Literal):
+            return _date_of(node.this) if node.is_string else None
+        if isinstance(node, exp.Placeholder):
+            var = node.this
+            value = parameters.get(var.name if isinstance(var, exp.Expression) else str(var or ""))
+            return _date_of(value) if isinstance(value, str) else None
+        if isinstance(node, exp.CurrentTimestamp) or name in ("now", "now64"):
+            return _NOW_AT_LEAST
+        if isinstance(node, (exp.Add, exp.Sub)) or name in ("adddays", "subtractdays"):
+            base, moved = (node.this, node.expression) if not name else (arguments + [None])[:2]
+            if base is None or moved is None:
+                return None
+            start, length = _earliest(base, parameters, depth + 1), _interval(moved)
+            if start is None or length is None:
+                return None
+            return start if isinstance(node, exp.Add) or name == "adddays" else start - length
+        if name == "greatest":
+            known = [_earliest(argument, parameters, depth + 1) for argument in arguments]
+            return max((instant for instant in known if instant is not None), default=None)
+        if isinstance(node, exp.Cast) or (name in _WITHIN_A_DAY and arguments):
+            start = _earliest(
+                node.this if isinstance(node, exp.Cast) else arguments[0], parameters, depth + 1
+            )
+            return start - timedelta(days=1) if start is not None else None
+    except OverflowError:
+        return None
+    return None
+
+
+def _rejects_padded_row(start: exp.Expression | None, parameters: Mapping[str, Any]) -> bool:
+    """True if a window starting at *start* is known to exclude a padded row's time."""
+    earliest = _earliest(start, parameters) if start is not None else None
+    return earliest is not None and earliest >= _AFTER_PADDED_TIME
+
+
+def _join_exposure(select: exp.Expression) -> dict[int, tuple[str, str]]:
+    """Map each table node a join of *select* pads or picks from to how, and the join.
+
+    A view narrowed to the caller's window holds only the rows inside it. That is
+    exact for a table the WHERE clause filters row by row: one side of an inner or
+    comma join, or the side of an outer join that keeps every row. Two kinds of side
+    decide which rows exist from rows the window would remove first, each verified
+    on ClickHouse 25.2 against the same query over unscoped tables:
+
+    * ``"padded"``: the side ClickHouse fills in with defaults when nothing matches,
+      which is the right of a LEFT JOIN, the left of a RIGHT JOIN, both sides of a
+      FULL JOIN, and the side an ANTI JOIN returns as defaults. A row the window
+      removes no longer matches, so its partner comes back padded, with the time read
+      as 1970-01-01, and a filter that admits 1970 keeps a row ClickHouse never
+      produces. This is safe again when the filter rejects the padded time: ClickHouse
+      then turns the join into an inner one and filters first itself.
+    * ``"picked"``: the side an ANY, SEMI or ASOF join reads one match from.
+      ClickHouse picks the match before it applies the WHERE clause, so a narrowed
+      view changes which match is picked.
+
+    A join's left side is every table before it in the FROM clause, the tables of a
+    bracketed join included, and a table both padded and picked is reported as
+    picked, the stricter of the two.
+    """
+    exposure: dict[int, tuple[str, str]] = {}
+    if isinstance(select, exp.Select):
+        source = select.args.get("from")
+        _expose(
+            source.this if isinstance(source, exp.From) else None,
+            select.args.get("joins"),
+            exposure,
+        )
+    return exposure
+
+
+def _expose(
+    first: exp.Expression | None,
+    joins: list[exp.Join] | None,
+    exposure: dict[int, tuple[str, str]],
+) -> list[exp.Expression]:
+    """Record in *exposure* what *joins* do to the tables before them, starting from
+    *first*, and return every table node they join."""
+    before = _joined_tables(first, exposure)
+    for join in joins or []:
+        kind, side = (join.kind or "").upper(), (join.side or "").upper()
+        if kind == "ARRAY":
+            continue
+        label = " ".join(part for part in (side, kind, "JOIN") if part)
+        # Without a side, ClickHouse reads SEMI and ANTI as LEFT, and ANY as INNER,
+        # which keeps one row per key from each side.
+        if not side and kind in ("SEMI", "ANTI"):
+            side = "LEFT"
+        joined = _joined_tables(join.this, exposure)
+        padded = joined if side in ("LEFT", "FULL") else []
+        padded = padded + (before if side in ("RIGHT", "FULL") else [])
+        picked: list[exp.Expression] = []
+        if kind in ("ANY", "SEMI", "ASOF"):
+            picked = before[:] if side == "RIGHT" else joined[:]
+            picked += before if kind == "ANY" and not side else []
+        for node in padded:
+            exposure.setdefault(id(node), ("padded", label))
+        for node in picked:
+            exposure[id(node)] = ("picked", label)
+        before = before + joined
+    return before
+
+
+def _joined_tables(
+    node: exp.Expression | None, exposure: dict[int, tuple[str, str]]
+) -> list[exp.Expression]:
+    """The table nodes one side of a join stands for.
+
+    A bracketed join, ``(a JOIN b ON ...)``, reads as a subquery around ``a``, with
+    the joins on ``a``. Its tables belong to the enclosing scope, so its joins are
+    recorded too. A real subquery's tables belong to its own scope, which is never
+    looked up in this one, so collecting them is harmless.
+    """
+    if node is None:
+        return []
+    if isinstance(node, exp.Subquery) and not isinstance(node.this, (exp.Select, exp.SetOperation)):
+        joins = [*(node.this.args.get("joins") or []), *(node.args.get("joins") or [])]
+        return _expose(node.this, joins, exposure)
+    if isinstance(node, exp.Table):
+        return [node]
+    return list(node.find_all(exp.Table))
+
+
+def _exposed_window_error(
+    exposure: tuple[str, str], reference: str, table: str, column: str
+) -> SqlValidationError:
+    """The refusal for a WHERE window on a side that *exposure* says cannot be narrowed."""
+    how, join = exposure
+    side = f"`{reference}` is the side {'an' if join[0] in 'AEIOU' else 'a'} {join}"
+    if how == "picked":
+        return SqlValidationError(
+            f"Query filters on `{reference}.{column}`, but {side} picks its match from. "
+            "ClickHouse picks the match before it applies the WHERE clause, so scoping the "
+            "filter would change which match is picked. To pick only among the rows inside the "
+            f"window, filter `{table}` in a subquery inside the join; otherwise use a join "
+            "without ANY, SEMI or ASOF."
+        )
+    if "ANTI" in join:
+        instead = (
+            f"To compare against only the rows inside the window, filter `{table}` in a "
+            "subquery inside the join."
+        )
+    else:
+        instead = (
+            "To keep only the matches inside the window, use an INNER JOIN; to keep every row "
+            f"of the other side, filter `{table}` in a subquery inside the join."
+        )
+    return SqlValidationError(
+        f"Query filters on `{reference}.{column}`, but {side} fills with defaults when nothing "
+        "matches, where the time reads 1970-01-01. On that side only a filter with a lower "
+        f"bound after 1970 can be scoped, as in `{reference}.{column} >= now() - INTERVAL 7 "
+        f"DAY`. {instead}"
+    )
 
 
 def _make_placeholder() -> exp.Placeholder:
@@ -910,7 +1180,10 @@ def _verify_rewritten_ast(
 
 
 def scope_and_render(
-    sql: str, project_id: str, retention_floor: datetime | None = None
+    sql: str,
+    project_id: str,
+    retention_floor: datetime | None = None,
+    parameters: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Validate, scope, and render *sql* for *project_id*.
 
@@ -920,6 +1193,9 @@ def scope_and_render(
         retention_floor: Earliest instant the caller may read, as a naive UTC
             ``datetime`` (timezone-aware values are converted to naive UTC), or
             ``None`` when the plan has no retention limit.
+        parameters: The caller's values for its ``{name:Type}`` placeholders, by
+            name, or ``None``. Read only to tell whether such a lower bound on a
+            side a join pads is after 1970; nothing of them is rendered.
 
     Steps
     -----
@@ -994,7 +1270,7 @@ def scope_and_render(
     # Computed before the transform, and keyed on node identity, which is why the
     # transform below runs with copy=False: the tree was already copied at step 2,
     # and a second copy would hand the callback nodes these keys do not match.
-    bounds = _bounds_by_table(tree)
+    bounds = _bounds_by_table(tree, parameters)
     floor_node = _floor_bound(retention_floor) if retention_floor is not None else None
 
     # Step 5 — Layer-2 rewrite.

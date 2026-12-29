@@ -295,6 +295,37 @@ class TestRefusedBeforeExecution:
         assert not client.calls
 
 
+class TestParametersReachTheRewriter:
+    """The rewriter reads a ``{name:Type}`` lower bound by its value on a side a join
+    pads, so the caller's values have to reach it, and a value that may admit a padded
+    row has to stop the query before it is sent."""
+
+    SQL = (
+        "SELECT count() FROM traces AS t LEFT JOIN spans AS s ON s.trace_id = t.trace_id"
+        " WHERE s.span_start_time >= {since:DateTime64(3)}"
+    )
+
+    def test_the_caller_s_values_are_forwarded(self) -> None:
+        client = FakeClient(rows=[["s1"]])
+        with patch(
+            "rest.services.sql.service.scope_and_render",
+            return_value=("SELECT 1", {"scope_project_id": "p"}),
+        ) as render:
+            _service(client).run(self.SQL, PID, parameters={"since": "2026-09-03 00:00:00"})
+        assert render.call_args.kwargs["parameters"] == {"since": "2026-09-03 00:00:00"}
+
+    def test_a_start_after_1970_runs(self) -> None:
+        client = FakeClient(rows=[["s1"]])
+        _service(client).run(self.SQL, PID, parameters={"since": "2026-09-03 00:00:00"})
+        assert client.calls
+
+    def test_a_start_that_may_admit_a_padded_row_never_reaches_the_client(self) -> None:
+        client = FakeClient(rows=[["s1"]])
+        with pytest.raises(SqlValidationError, match="fills with defaults"):
+            _service(client).run(self.SQL, PID, parameters={"since": "1900-01-01 00:00:00"})
+        assert not client.calls
+
+
 # ---------------------------------------------------------------------------
 # What a failure tells the caller
 # ---------------------------------------------------------------------------
@@ -754,7 +785,7 @@ class TestRetentionFloor:
         ) as render:
             _service(client).run("SELECT span_id FROM spans", PID, retention_floor=floor)
         render.assert_called_once()
-        assert render.call_args.kwargs == {"retention_floor": floor}
+        assert render.call_args.kwargs == {"retention_floor": floor, "parameters": {}}
 
     def test_the_floor_defaults_to_none_meaning_no_limit(self) -> None:
         client = FakeClient(rows=[["s1"]])
@@ -763,4 +794,4 @@ class TestRetentionFloor:
             return_value=("SELECT 1", {"scope_project_id": "p"}),
         ) as render:
             _service(client).run("SELECT span_id FROM spans", PID)
-        assert render.call_args.kwargs == {"retention_floor": None}
+        assert render.call_args.kwargs == {"retention_floor": None, "parameters": {}}

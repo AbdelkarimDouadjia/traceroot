@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 import rest.routers.public.sql as sql_router
 from rest.main import app
 from rest.routers.public.deps import AuthResult, authenticate_public_caller
-from rest.services.sql.errors import SqlExecutionError
+from rest.services.sql.errors import SqlExecutionError, SqlValidationError
 from rest.services.sql.schema import PUBLIC_TABLES
 from rest.services.sql.service import SqlQueryService
 from shared.config import settings
@@ -633,3 +633,18 @@ def test_the_route_reports_a_real_database_error_without_its_text(
     assert resp.status_code in (400, 500), f"{label}: {resp.status_code}"
     _assert_no_leak(resp.text)
     assert sql not in resp.text
+
+
+def test_a_parameter_start_on_a_padded_side_is_read_by_its_value(service, spy):
+    """The rewriter reads the caller's value to tell that this start rejects a padded
+    row. After 1970 the query runs and matches its inner join; before, it never leaves."""
+    sql = (
+        "SELECT count() FROM traces AS t LEFT JOIN spans AS s ON s.trace_id = t.trace_id"
+        " WHERE s.span_start_time >= {since:DateTime64(3)}"
+    )
+    after = service.run(sql, PROJECT_A, parameters={"since": "2026-09-03 00:00:00"})
+    assert after.rows == [[12]]
+    sent = len(spy.calls)
+    with pytest.raises(SqlValidationError, match="fills with defaults"):
+        service.run(sql, PROJECT_A, parameters={"since": "1900-01-01 00:00:00"})
+    assert len(spy.calls) == sent, "a refused query reached ClickHouse"

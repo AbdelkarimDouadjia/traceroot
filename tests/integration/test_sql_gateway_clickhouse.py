@@ -56,7 +56,7 @@ def _render(sql: str, project: str, *, open_bounds: bool = False) -> tuple[str, 
     if not open_bounds:
         return rewriter.scope_and_render(sql, project)
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(rewriter, "_bounds_by_table", lambda tree: {})
+        mp.setattr(rewriter, "_bounds_by_table", lambda tree, parameters=None: {})
         return rewriter.scope_and_render(sql, project)
 
 
@@ -655,6 +655,90 @@ def test_a_self_join_reads_every_trace_on_the_side_its_filter_does_not_name(gate
     rows = sorted(_rows(gateway, sql, PROJECT_A))
     assert len(_values(rows)) > 1, "every match came from the filtered trace"
     assert rows == sorted(_rows(gateway, sql, PROJECT_A, open_bounds=True))
+
+
+# A join's padded and picked sides. Each trace in PROJECT_A starts at 10:00 on one of
+# four days, with three spans a second apart, so a cut between two days splits the
+# traces and never one trace's spans.
+_DAY_CUT = "'2026-09-03 00:00:00'"
+
+
+def _join(join: str, where: str) -> str:
+    return (
+        f"SELECT t.trace_id, s.span_id FROM traces AS t {join} spans AS s"
+        f" ON s.trace_id = t.trace_id WHERE {where}"
+    )
+
+
+def test_a_window_on_the_padded_side_of_an_outer_join_is_refused_not_answered_wrongly(
+    gateway, scoping_mode
+):
+    """The live version of why the refusal exists. Narrowed to the window, the spans view
+    no longer holds the spans of the four traces that start after the cut, so a LEFT JOIN
+    fills them in with defaults, a span start of 1970-01-01 passes the caller's own
+    filter, and the gateway returned 22 rows where the same query over open views
+    returns 18. Refusing makes that unreachable, so this asserts the refusal."""
+    sql = _join("LEFT JOIN", f"s.span_start_time < {_DAY_CUT}")
+    reference = _rows(gateway, sql, PROJECT_A, open_bounds=True)
+    assert len(reference) == 18
+    assert all(span for _, span in reference), "no trace is padded over open views"
+    with pytest.raises(SqlValidationError, match="fills with defaults"):
+        _rows(gateway, sql, PROJECT_A)
+
+
+@pytest.mark.parametrize("join", ["LEFT JOIN", "FULL JOIN"])
+def test_a_start_after_1970_on_a_padded_side_still_narrows_the_scan(gateway, scoping_mode, join):
+    """Kept rather than refused. A padded row fails this filter, so ClickHouse itself turns
+    the join into an inner one, and the window only prunes the scan."""
+    sql = _join(join, f"s.span_start_time >= {_DAY_CUT}")
+    rendered, _ = _render(sql, PROJECT_A)
+    assert "start_time = toTimeZone(toDateTime64('2026-09-03 00:00:00', 3), timezone())" in (
+        rendered
+    ), "the window did not reach the spans view, so this proves nothing"
+    rows = sorted(_rows(gateway, sql, PROJECT_A))
+    assert len(rows) == 12
+    assert rows == sorted(_rows(gateway, sql, PROJECT_A, open_bounds=True))
+
+
+def test_the_kept_side_of_an_outer_join_still_takes_its_window(gateway):
+    sql = _join("LEFT JOIN", f"t.trace_start_time < {_DAY_CUT}")
+    rendered, _ = _render(sql, PROJECT_A)
+    assert "end_time = toTimeZone(toDateTime64('2026-09-03 00:00:00', 3), timezone())" in (rendered)
+    rows = sorted(_rows(gateway, sql, PROJECT_A))
+    assert len(rows) == 18
+    assert rows == sorted(_rows(gateway, sql, PROJECT_A, open_bounds=True))
+
+
+def test_the_rewrite_the_refusal_suggests_answers(gateway):
+    """The window moved into a subquery inside the join, where it is that subquery's own."""
+    sql = (
+        "SELECT t.trace_id, s.span_id FROM traces AS t LEFT JOIN"
+        f" (SELECT trace_id, span_id FROM spans WHERE span_start_time < {_DAY_CUT}) AS s"
+        " ON s.trace_id = t.trace_id"
+    )
+    rows = sorted(_rows(gateway, sql, PROJECT_A))
+    # Every trace: those before the cut with their spans, the four after it filled in.
+    assert len(rows) == 22
+    assert sum(1 for _, span in rows if not span) == 4
+    assert rows == sorted(_rows(gateway, sql, PROJECT_A, open_bounds=True))
+
+
+def test_a_window_on_the_side_an_asof_join_picks_from_is_refused(gateway):
+    """For each span, the latest earlier span of its trace, kept when that one started in
+    the first second of the first day. ClickHouse picks first and filters after: the span
+    at 10:00:02 picks the one at 10:00:01 and is dropped. A spans view narrowed to that
+    second holds only 10:00:00, so it would pick that one instead and keep the row,
+    6 rows where open views return 3."""
+    sql = (
+        "SELECT a.span_id, b.span_id FROM spans AS a ASOF LEFT JOIN spans AS b"
+        " ON b.trace_id = a.trace_id AND a.span_start_time > b.span_start_time"
+        " WHERE b.span_start_time >= '2026-09-01 10:00:00'"
+        " AND b.span_start_time < '2026-09-01 10:00:01'"
+    )
+    reference = sorted(_rows(gateway, sql, PROJECT_A, open_bounds=True))
+    assert reference == [(f"a-t{i}-s1", f"a-t{i}-s0") for i in (0, 4, 8)]
+    with pytest.raises(SqlValidationError, match="picks its match from"):
+        _rows(gateway, sql, PROJECT_A)
 
 
 def test_a_retracted_span_stays_hidden_when_filtered_by_its_trace(gateway):

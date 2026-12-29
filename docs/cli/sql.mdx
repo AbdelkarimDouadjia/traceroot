@@ -150,7 +150,9 @@ The gateway rejects:
 - `FINAL`, `SAMPLE`, `SETTINGS`, and `FORMAT` clauses;
 - any reference or alias named `project_id`;
 - a CTE named `spans` or `traces`;
-- a `WHERE` that filters on `span_start_time` or `trace_start_time` in any other form than a direct comparison with a constant (`>=`, `>`, `<`, `<=`, `=`, or `BETWEEN`), joined to the rest of the clause by `AND`; and
+- a `WHERE` that filters on `span_start_time` or `trace_start_time` in any other form than a direct comparison with a constant (`>=`, `>`, `<`, `<=`, `=`, or `BETWEEN`), joined to the rest of the clause by `AND`;
+- a `WHERE` filter on `span_start_time` or `trace_start_time` of the side of a join that is filled in with defaults when nothing matches (the right side of a `LEFT JOIN`, the left side of a `RIGHT JOIN`, either side of a `FULL JOIN`, and the side an `ANTI JOIN` checks against), unless it has a lower bound after 1970, such as `>= now() - INTERVAL 7 DAY`, because a filled-in row reads 1970-01-01;
+- a `WHERE` filter on those columns of the side an `ANY`, `SEMI`, or `ASOF` join picks its match from. On either kind of side, filter the table in a subquery inside the join instead; and
 - parameter names `project_id` or beginning with `scope_`, which are reserved for server-side scoping.
 
 Queries are limited to 65,536 characters. A request can bind at most 100 parameters, whose serialized JSON is limited to 16,384 characters.

@@ -422,7 +422,7 @@ class SqlQueryService:
 
         # Layers 1 to 3. Raises SqlValidationError, which the caller maps to 400.
         scoped_sql, bind_params = scope_and_render(
-            query, project_id, retention_floor=retention_floor
+            query, project_id, retention_floor=retention_floor, parameters=caller_params
         )
 
         # The scope bind goes on last and wins outright. The scrub above already

@@ -1458,6 +1458,404 @@ class TestRetentionFloor:
 
 
 # ---------------------------------------------------------------------------
+# A join's padded and picked sides. A view narrowed to the caller's window holds
+# only the rows inside it, which changes the answer on two kinds of side: the one
+# a join fills with defaults when nothing matches, and the one an ANY, SEMI or
+# ASOF join picks its match from. See ``_join_exposure``.
+# ---------------------------------------------------------------------------
+_TRACES_THEN_SPANS = (
+    "SELECT count() FROM traces AS t {join} spans AS s ON s.trace_id = t.trace_id WHERE {where}"
+)
+_ASOF = (
+    "SELECT count() FROM traces AS t {join} spans AS s"
+    " ON s.trace_id = t.trace_id AND t.trace_start_time >= s.span_start_time WHERE {where}"
+)
+
+
+def _joined(join: str, where: str) -> str:
+    return (_ASOF if "ASOF" in join else _TRACES_THEN_SPANS).format(join=join, where=where)
+
+
+def _article(join: str) -> str:
+    return "an" if join.startswith(("ANTI", "ANY", "ASOF")) else "a"
+
+
+def _window(
+    sql: str, alias: str, parameters: dict | None = None
+) -> tuple[exp.Expression, exp.Expression]:
+    """The start and end the view call aliased *alias* is handed."""
+    if parameters is None:
+        rendered, _ = scope_and_render(sql, PID)
+    else:
+        rendered, _ = scope_and_render(sql, PID, parameters=parameters)
+    (arguments,) = [arguments for _, called, arguments in _view_calls(rendered) if called == alias]
+    return arguments["start_time"], arguments["end_time"]
+
+
+#: A window on a padded side that a padded row's 1970-01-01 passes. Narrowing the
+#: view would turn rows that matched outside the window into padded rows the
+#: filter keeps: on ClickHouse 25.2 the first returned 548 rows where the same
+#: query over unscoped tables returns 233.
+ADMITS_A_PADDED_ROW = [
+    (
+        "LEFT JOIN, an upper bound only",
+        _joined("LEFT JOIN", "s.span_start_time < '2026-09-03'"),
+        "s",
+        "LEFT JOIN",
+    ),
+    (
+        "LEFT OUTER JOIN, an inclusive upper bound",
+        _joined("LEFT OUTER JOIN", "s.span_start_time <= '2026-09-03'"),
+        "s",
+        "LEFT OUTER JOIN",
+    ),
+    (
+        "a start before 1970",
+        _joined(
+            "LEFT JOIN",
+            "s.span_start_time >= '1900-01-01' AND s.span_start_time < '2026-09-03'",
+        ),
+        "s",
+        "LEFT JOIN",
+    ),
+    (
+        "a relative start that reaches back past 1970",
+        _joined("LEFT JOIN", "s.span_start_time >= now() - INTERVAL 100 YEAR"),
+        "s",
+        "LEFT JOIN",
+    ),
+    (
+        "a start the gateway cannot date",
+        _joined("LEFT JOIN", "s.span_start_time >= toDateTime(1788393600)"),
+        "s",
+        "LEFT JOIN",
+    ),
+    (
+        "a parameter the caller sent no value for",
+        _joined("LEFT JOIN", "s.span_start_time >= {since:DateTime64(3)}"),
+        "s",
+        "LEFT JOIN",
+    ),
+    (
+        "RIGHT JOIN, its left side",
+        _joined("RIGHT JOIN", "t.trace_start_time < '2026-09-03'"),
+        "t",
+        "RIGHT JOIN",
+    ),
+    (
+        "FULL JOIN, its left side",
+        _joined("FULL JOIN", "t.trace_start_time < '2026-09-03'"),
+        "t",
+        "FULL JOIN",
+    ),
+    (
+        "FULL JOIN, its right side",
+        _joined("FULL JOIN", "s.span_start_time < '2026-09-03'"),
+        "s",
+        "FULL JOIN",
+    ),
+    (
+        "LEFT ANTI JOIN, its right side",
+        _joined("LEFT ANTI JOIN", "s.span_start_time < '2026-09-03'"),
+        "s",
+        "LEFT ANTI JOIN",
+    ),
+    (
+        "ANTI JOIN without a side, which is LEFT",
+        _joined("ANTI JOIN", "s.span_start_time < '2026-09-03'"),
+        "s",
+        "ANTI JOIN",
+    ),
+    (
+        "RIGHT ANTI JOIN, its left side",
+        _joined("RIGHT ANTI JOIN", "t.trace_start_time < '2026-09-03'"),
+        "t",
+        "RIGHT ANTI JOIN",
+    ),
+    (
+        "a table joined before a RIGHT JOIN",
+        "SELECT count() FROM spans AS a JOIN traces AS t ON a.trace_id = t.trace_id"
+        " RIGHT JOIN spans AS s ON s.trace_id = t.trace_id WHERE a.span_start_time < '2026-09-03'",
+        "a",
+        "RIGHT JOIN",
+    ),
+]
+
+#: Windows on a padded side whose start a padded row's 1970-01-01 fails, in each
+#: form a lower bound takes. ClickHouse turns such a join into an inner one and
+#: filters before joining, so the view keeps the window an inner join gets.
+REJECTS_A_PADDED_ROW = [
+    ("a date", "s.span_start_time >= '2026-09-03'"),
+    (
+        "a half-open window",
+        "s.span_start_time >= '2026-09-01' AND s.span_start_time < '2026-09-03'",
+    ),
+    ("an exclusive start", "s.span_start_time > '2026-09-03'"),
+    ("BETWEEN", "s.span_start_time BETWEEN '2026-09-01' AND '2026-09-03'"),
+    ("equality", "s.span_start_time = '2026-09-03 10:00:00'"),
+    ("a relative window", "s.span_start_time >= now() - INTERVAL 7 DAY"),
+    ("two intervals", "s.span_start_time >= now64() - INTERVAL 1 DAY - INTERVAL 2 HOUR"),
+    ("a bare number", "s.span_start_time >= now() - 3600"),
+    ("subtractDays", "s.span_start_time >= subtractDays(now(), 7)"),
+    ("a truncation", "s.span_start_time >= toStartOfDay(now())"),
+    (
+        "a timezone conversion",
+        "s.span_start_time >= toDateTime('2026-09-01 09:00:00', 'Asia/Tokyo')",
+    ),
+    ("a cast", "s.span_start_time >= CAST('2026-09-01' AS DateTime)"),
+    (
+        "the greater of two starts",
+        "s.span_start_time >= '1900-01-01' AND s.span_start_time >= '2026-09-01'",
+    ),
+    (
+        "an upper bound beside such a start",
+        "s.span_start_time >= now() - INTERVAL 1 DAY AND s.span_start_time < now()",
+    ),
+]
+
+#: The side a join keeps every row of, or matches row by row, filtered with the
+#: upper bound a padded side is refused. The window reaches it as it reaches an
+#: inner join's: (label, join, where, alias).
+KEPT_SIDES = [
+    ("LEFT JOIN, its left side", "LEFT JOIN", "t.trace_start_time < '2026-09-03'", "t"),
+    ("RIGHT JOIN, its right side", "RIGHT JOIN", "s.span_start_time < '2026-09-03'", "s"),
+    ("LEFT ANTI JOIN, its left side", "LEFT ANTI JOIN", "t.trace_start_time < '2026-09-03'", "t"),
+    ("LEFT ANY JOIN, its left side", "LEFT ANY JOIN", "t.trace_start_time < '2026-09-03'", "t"),
+    ("RIGHT ANY JOIN, its right side", "RIGHT ANY JOIN", "s.span_start_time < '2026-09-03'", "s"),
+    ("LEFT SEMI JOIN, its left side", "LEFT SEMI JOIN", "t.trace_start_time < '2026-09-03'", "t"),
+    (
+        "RIGHT SEMI JOIN, its right side",
+        "RIGHT SEMI JOIN",
+        "s.span_start_time < '2026-09-03'",
+        "s",
+    ),
+    ("ASOF JOIN, its left side", "ASOF JOIN", "t.trace_start_time < '2026-09-03'", "t"),
+    ("INNER JOIN, either side", "INNER JOIN", "s.span_start_time < '2026-09-03'", "s"),
+]
+
+#: The side an ANY, SEMI or ASOF join picks its match from. ClickHouse picks first
+#: and filters after, so a window there changes which match is picked, whatever its
+#: start: on 25.2, a trace whose spans straddle a start after 1970 came back from
+#: the gateway where the same query over unscoped tables drops it. (label, join,
+#: where, alias).
+PICKED_SIDES = [
+    ("LEFT ANY JOIN, its right side", "LEFT ANY JOIN", "s.span_start_time >= '2026-09-03'", "s"),
+    ("ANY JOIN, its right side", "ANY JOIN", "s.span_start_time >= '2026-09-03'", "s"),
+    # Without a side, ANY is INNER, which keeps one row per key from each side.
+    ("ANY JOIN, its left side", "ANY JOIN", "t.trace_start_time >= '2026-09-03'", "t"),
+    ("RIGHT ANY JOIN, its left side", "RIGHT ANY JOIN", "t.trace_start_time >= '2026-09-03'", "t"),
+    (
+        "LEFT SEMI JOIN, its right side",
+        "LEFT SEMI JOIN",
+        "s.span_start_time >= '2026-09-03'",
+        "s",
+    ),
+    (
+        "SEMI JOIN without a side, which is LEFT",
+        "SEMI JOIN",
+        "s.span_start_time < '2026-09-03'",
+        "s",
+    ),
+    (
+        "RIGHT SEMI JOIN, its left side",
+        "RIGHT SEMI JOIN",
+        "t.trace_start_time >= '2026-09-03'",
+        "t",
+    ),
+    ("ASOF JOIN, its right side", "ASOF JOIN", "s.span_start_time >= '2026-09-03'", "s"),
+    # Padded and picked both: reported as the stricter of the two.
+    (
+        "LEFT ASOF JOIN, its right side",
+        "LEFT ASOF JOIN",
+        "s.span_start_time >= '2026-09-03'",
+        "s",
+    ),
+]
+
+
+class TestJoinSides:
+    @pytest.mark.parametrize(
+        "label,sql,alias,join", ADMITS_A_PADDED_ROW, ids=[c[0] for c in ADMITS_A_PADDED_ROW]
+    )
+    def test_a_window_a_padded_row_passes_is_refused(
+        self, label: str, sql: str, alias: str, join: str
+    ) -> None:
+        with pytest.raises(SqlValidationError, match="fills with defaults") as refused:
+            scope_and_render(sql, PID)
+        assert f"`{alias}." in str(refused.value), label
+        assert f"{_article(join)} {join} fills" in str(refused.value), label
+
+    @pytest.mark.parametrize(
+        "label,where", REJECTS_A_PADDED_ROW, ids=[c[0] for c in REJECTS_A_PADDED_ROW]
+    )
+    @pytest.mark.parametrize("join", ["LEFT JOIN", "FULL JOIN", "LEFT ANTI JOIN"])
+    def test_a_start_after_1970_still_reaches_a_padded_side(
+        self, label: str, where: str, join: str
+    ) -> None:
+        window = _window(_joined(join, where), "s")
+        assert window == _window(_joined("JOIN", where), "s"), label
+        # Not the open window a side without a filter is handed.
+        assert window != _window(_joined(join, "s.name = 'x'"), "s"), label
+
+    def test_a_start_after_1970_still_reaches_the_left_side_of_a_right_join(self) -> None:
+        where = "t.trace_start_time >= '2026-09-03'"
+        assert _window(_joined("RIGHT JOIN", where), "t") == _window(_joined("JOIN", where), "t")
+
+    @pytest.mark.parametrize("label,join,where,alias", KEPT_SIDES, ids=[c[0] for c in KEPT_SIDES])
+    def test_a_side_the_join_keeps_gets_the_window_an_inner_join_gets(
+        self, label: str, join: str, where: str, alias: str
+    ) -> None:
+        window = _window(_joined(join, where), alias)
+        assert window == _window(_joined("JOIN", where), alias), label
+        assert window != _window(_joined(join, "t.name = 'x'"), alias), label
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT count() FROM traces AS t, spans AS s"
+            " WHERE s.trace_id = t.trace_id AND s.span_start_time < '2026-09-03'",
+            "SELECT count() FROM traces AS t CROSS JOIN spans AS s"
+            " WHERE s.span_start_time < '2026-09-03'",
+            "SELECT count() FROM spans AS s ARRAY JOIN mapKeys(s.metadata) AS k"
+            " WHERE s.span_start_time < '2026-09-03'",
+        ],
+        ids=["a comma join", "CROSS JOIN", "ARRAY JOIN"],
+    )
+    def test_a_join_that_pads_and_picks_nothing_keeps_the_window(self, sql: str) -> None:
+        _, end = _window(sql, "s")
+        assert "2026-09-03" in end.sql()
+
+    @pytest.mark.parametrize(
+        "label,join,where,alias", PICKED_SIDES, ids=[c[0] for c in PICKED_SIDES]
+    )
+    def test_a_window_on_a_picked_side_is_refused(
+        self, label: str, join: str, where: str, alias: str
+    ) -> None:
+        with pytest.raises(SqlValidationError, match="picks its match from") as refused:
+            scope_and_render(_joined(join, where), PID)
+        assert f"`{alias}." in str(refused.value), label
+        assert f"{_article(join)} {join} picks" in str(refused.value), label
+
+    @pytest.mark.parametrize(
+        "join", ["LEFT JOIN", "FULL JOIN", "LEFT ANTI JOIN", "LEFT ANY JOIN", "ASOF JOIN"]
+    )
+    def test_a_padded_or_picked_side_without_a_window_is_read_open_as_before(
+        self, join: str
+    ) -> None:
+        # Nothing to narrow, so nothing to refuse: the caller's filter names no time.
+        sql = _joined(join, "s.name = 'x' AND t.trace_start_time >= '2026-09-01'")
+        assert _window(sql, "s") == _window(_joined(join, "s.name = 'x'"), "s")
+
+    @pytest.mark.parametrize(
+        "sql,join",
+        [
+            (
+                "SELECT count() FROM (traces AS t JOIN spans AS a ON a.trace_id = t.trace_id)"
+                " RIGHT JOIN spans AS s ON s.trace_id = t.trace_id"
+                " WHERE a.span_start_time < '2026-09-03'",
+                "a RIGHT JOIN",
+            ),
+            (
+                "SELECT count() FROM (traces AS t LEFT JOIN spans AS a ON a.trace_id = t.trace_id)"
+                " JOIN spans AS s ON s.trace_id = t.trace_id"
+                " WHERE a.span_start_time < '2026-09-03'",
+                "a LEFT JOIN",
+            ),
+        ],
+        ids=["padded by the join after the brackets", "padded by the join inside them"],
+    )
+    def test_a_table_inside_a_bracketed_join_is_exposed_like_any_other(
+        self, sql: str, join: str
+    ) -> None:
+        # The tables inside the brackets belong to the enclosing scope.
+        with pytest.raises(SqlValidationError, match=f"`a` is the side {join} fills"):
+            scope_and_render(sql, PID)
+
+    def test_filtering_the_side_inside_a_subquery_is_scoped_there(self) -> None:
+        # What the refusal suggests: the subquery's own WHERE clause is its window.
+        rendered, _ = scope_and_render(
+            "SELECT count() FROM traces AS t LEFT JOIN"
+            " (SELECT trace_id FROM spans WHERE span_start_time < '2026-09-03') AS s"
+            " ON s.trace_id = t.trace_id",
+            PID,
+        )
+        (arguments,) = [a for view, _, a in _view_calls(rendered) if view == "spans_public_v1"]
+        assert "2026-09-03" in arguments["end_time"].sql()
+
+    @pytest.mark.parametrize(
+        "join,advice",
+        [
+            ("LEFT JOIN", "use an INNER JOIN; to keep every row of the other side, filter `spans`"),
+            (
+                "LEFT ANTI JOIN",
+                "To compare against only the rows inside the window, filter `spans`",
+            ),
+            ("LEFT ANY JOIN", "To pick only among the rows inside the window, filter `spans`"),
+        ],
+    )
+    def test_the_refusal_says_what_each_way_out_keeps(self, join: str, advice: str) -> None:
+        with pytest.raises(SqlValidationError) as refused:
+            scope_and_render(_joined(join, "s.span_start_time < '2026-09-03'"), PID)
+        assert advice in str(refused.value)
+
+    def test_an_unaliased_table_is_named_by_its_table(self) -> None:
+        with pytest.raises(SqlValidationError, match=r"`spans\.span_start_time`.*`spans`"):
+            scope_and_render(
+                "SELECT count() FROM traces LEFT JOIN spans ON spans.trace_id = traces.trace_id"
+                " WHERE spans.span_start_time < '2026-09-03'",
+                PID,
+            )
+
+    @pytest.mark.parametrize(
+        "start",
+        [
+            # Deeper than Python's recursion limit, which reading it level by level
+            # would hit, and still well under the query length limit.
+            "now()" + " - INTERVAL 1 SECOND" * 1100,
+            "now() - INTERVAL 999999999 YEAR",
+            "now() - INTERVAL 900000 DAY",
+            "now() - INTERVAL -1 DAY",
+        ],
+        ids=[
+            "a deep chain",
+            "an interval too long to count",
+            "past year 1",
+            "a negative interval",
+        ],
+    )
+    def test_a_start_too_odd_to_date_is_refused_not_crashed_on(self, start: str) -> None:
+        with pytest.raises(SqlValidationError, match="fills with defaults"):
+            scope_and_render(_joined("LEFT JOIN", f"s.span_start_time >= {start}"), PID)
+
+
+class TestJoinSideParameters:
+    SQL = _joined("LEFT JOIN", "s.span_start_time >= {since:DateTime64(3)}")
+
+    def test_a_parameter_start_after_1970_is_read_by_its_value(self) -> None:
+        inner = _joined("JOIN", "s.span_start_time >= {since:DateTime64(3)}")
+        values = {"since": "2026-09-03 00:00:00"}
+        assert _window(self.SQL, "s", values) == _window(inner, "s", values)
+
+    @pytest.mark.parametrize(
+        "parameters",
+        [{}, {"since": "1900-01-01 00:00:00"}, {"since": 1788393600}, {"since": "soon"}],
+        ids=["no value", "before 1970", "a number", "not a date"],
+    )
+    def test_a_parameter_start_that_may_admit_a_padded_row_is_refused(
+        self, parameters: dict
+    ) -> None:
+        with pytest.raises(SqlValidationError, match="fills with defaults"):
+            scope_and_render(self.SQL, PID, parameters=parameters)
+
+    def test_the_value_is_read_but_never_rendered(self) -> None:
+        rendered, binds = scope_and_render(
+            self.SQL, PID, parameters={"since": "2026-09-03 00:00:00"}
+        )
+        assert "2026-09-03" not in rendered
+        assert binds == {"scope_project_id": PID}
+
+
+# ---------------------------------------------------------------------------
 # Trace IDs. The spans view also takes the trace IDs a query filters on and
 # applies them inside its dedup, where the sort key can prune on them. The
 # caller's own predicate is left in place, so the list only ever narrows the
@@ -1646,7 +2044,7 @@ LEFT_ALONE = (
 def _without_hoisting(sql: str, monkeypatch: pytest.MonkeyPatch) -> str:
     """*sql* rendered with nothing read out of its WHERE clause, as before the hoist."""
     with monkeypatch.context() as patch:
-        patch.setattr(rewriter_mod, "_bounds_by_table", lambda tree: {})
+        patch.setattr(rewriter_mod, "_bounds_by_table", lambda tree, parameters=None: {})
         return scope_and_render(sql, PID)[0]
 
 
